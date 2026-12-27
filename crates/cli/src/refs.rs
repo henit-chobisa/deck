@@ -150,9 +150,9 @@ pub fn parse(argument: &str) -> anyhow::Result<Named> {
         None => (span, span),
     };
     let number = |text: &str, which: &str| -> anyhow::Result<u32> {
-        text.trim()
-            .parse::<u32>()
-            .map_err(|_| anyhow::anyhow!("`{text}` is not a {which} line number, in `{argument}`"))
+        line_number(text).ok_or_else(|| {
+            anyhow::anyhow!("`{text}` is not a {which} line number, in `{argument}`")
+        })
     };
 
     let (name, note) = named(note)?;
@@ -179,12 +179,9 @@ pub fn parse(argument: &str) -> anyhow::Result<Named> {
 /// keeps any `b.rs:12` it mentions. An argument with no such colon splits at
 /// the first space, and [`parse`] says what is wrong with what is left.
 fn split_off_note(argument: &str) -> (&str, Option<&str>) {
-    let is_range = |span: &str| {
-        let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-        match span.split_once('-') {
-            Some((first, last)) => number(first) && number(last),
-            None => number(span),
-        }
+    let is_range = |span: &str| match span.split_once('-') {
+        Some((first, last)) => line_number(first).is_some() && line_number(last).is_some(),
+        None => line_number(span).is_some(),
     };
     let boundary = argument.match_indices(':').find_map(|(colon, _)| {
         let rest = &argument[colon + 1..];
@@ -199,6 +196,16 @@ fn split_off_note(argument: &str) -> (&str, Option<&str>) {
             None => (argument, None),
         },
     }
+}
+
+/// One end of a range, as [`parse`] reads it.
+///
+/// Finding where the range ends and reading it have to agree on what a number
+/// is. When the finder knew only bare digits, `a.rs:+3 see b.rs:12` was split
+/// at `b.rs:12` — a range the reader would have taken at `+3` — and the ref
+/// pointed into a file named `a.rs:+3 see b.rs`.
+fn line_number(text: &str) -> Option<u32> {
+    text.trim().parse().ok()
 }
 
 /// A `[name]` at the front of a note, and the note after it.
@@ -322,6 +329,19 @@ mod tests {
                 r"C:\My Src\a.rs:3 see b.rs:12",
                 r"C:\My Src\a.rs",
                 LineRange::single(3),
+                Some("see b.rs:12"),
+            ),
+            // Whatever the reader takes as a line number ends the range too.
+            (
+                "a.rs:+3 see b.rs:12",
+                "a.rs",
+                LineRange::single(3),
+                Some("see b.rs:12"),
+            ),
+            (
+                "a.rs:\t3-5\t see b.rs:12",
+                "a.rs",
+                LineRange::new(3, 5),
                 Some("see b.rs:12"),
             ),
         ];
