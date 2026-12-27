@@ -8,8 +8,9 @@
 //! ```
 //!
 //! File, colon, range, then — after a single space — whatever is left is the
-//! note. It parses from the right rather than the left, because a Windows path
-//! has a colon in it and a note may have anything in it at all.
+//! note. The note starts after the first colon that has a range after it, not
+//! at the first space, because a path may have spaces in it, a Windows path has
+//! a colon in it, and a note may have anything in it at all.
 //!
 //! A note may open with a name in brackets, which is what the prose calls the
 //! pane:
@@ -132,10 +133,8 @@ pub fn written(argument: &str) -> anyhow::Result<Written> {
 /// When there is no `file:range` at the front of it, or the range is not two
 /// numbers.
 pub fn parse(argument: &str) -> anyhow::Result<Named> {
-    let (target, note) = match argument.split_once(' ') {
-        Some((target, note)) => (target, Some(note.trim().to_string())),
-        None => (argument, None),
-    };
+    let (target, note) = split_off_note(argument);
+    let note = note.map(|note| note.trim().to_string());
 
     // From the right: `C:\src\batch.ts:140-148` has three colons in it and only
     // the last one separates the file from the lines.
@@ -151,9 +150,9 @@ pub fn parse(argument: &str) -> anyhow::Result<Named> {
         None => (span, span),
     };
     let number = |text: &str, which: &str| -> anyhow::Result<u32> {
-        text.trim()
-            .parse::<u32>()
-            .map_err(|_| anyhow::anyhow!("`{text}` is not a {which} line number, in `{argument}`"))
+        line_number(text).ok_or_else(|| {
+            anyhow::anyhow!("`{text}` is not a {which} line number, in `{argument}`")
+        })
     };
 
     let (name, note) = named(note)?;
@@ -170,6 +169,43 @@ pub fn parse(argument: &str) -> anyhow::Result<Named> {
         before: None,
         values: Vec::new(),
     })
+}
+
+/// Where the `file:range` ends and the note begins.
+///
+/// Not at the first space: `docs/Design Notes.md:4-9` is one file. The end is
+/// the first colon that has a range after it and then a space or nothing, so a
+/// path keeps its spaces, a drive letter's colon is passed over, and a note
+/// keeps any `b.rs:12` it mentions. An argument with no such colon splits at
+/// the first space, and [`parse`] says what is wrong with what is left.
+fn split_off_note(argument: &str) -> (&str, Option<&str>) {
+    let is_range = |span: &str| match span.split_once('-') {
+        Some((first, last)) => line_number(first).is_some() && line_number(last).is_some(),
+        None => line_number(span).is_some(),
+    };
+    let boundary = argument.match_indices(':').find_map(|(colon, _)| {
+        let rest = &argument[colon + 1..];
+        let end = rest.find(' ').unwrap_or(rest.len());
+        is_range(&rest[..end]).then_some(colon + 1 + end)
+    });
+    match boundary {
+        Some(end) if end < argument.len() => (&argument[..end], Some(&argument[end + 1..])),
+        Some(_) => (argument, None),
+        None => match argument.split_once(' ') {
+            Some((target, note)) => (target, Some(note)),
+            None => (argument, None),
+        },
+    }
+}
+
+/// One end of a range, as [`parse`] reads it.
+///
+/// Finding where the range ends and reading it have to agree on what a number
+/// is. When the finder knew only bare digits, `a.rs:+3 see b.rs:12` was split
+/// at `b.rs:12` — a range the reader would have taken at `+3` — and the ref
+/// pointed into a file named `a.rs:+3 see b.rs`.
+fn line_number(text: &str) -> Option<u32> {
+    text.trim().parse().ok()
 }
 
 /// A `[name]` at the front of a note, and the note after it.
@@ -270,6 +306,51 @@ mod tests {
         let got = named(r"C:\src\batch.ts:140-148");
         assert_eq!(got.file, PathBuf::from(r"C:\src\batch.ts"));
         assert_eq!(got.range, LineRange::new(140, 148));
+    }
+
+    #[test]
+    fn a_path_may_have_spaces_in_it() {
+        // The note starts after the range, not at the first space, or a file
+        // in `Design Notes/` cannot be pointed at at all.
+        let cases = [
+            (
+                "docs/Design Notes.md:4-9 why",
+                "docs/Design Notes.md",
+                LineRange::new(4, 9),
+                Some("why"),
+            ),
+            (
+                "My Docs/a.rs:12",
+                "My Docs/a.rs",
+                LineRange::single(12),
+                None,
+            ),
+            (
+                r"C:\My Src\a.rs:3 see b.rs:12",
+                r"C:\My Src\a.rs",
+                LineRange::single(3),
+                Some("see b.rs:12"),
+            ),
+            // Whatever the reader takes as a line number ends the range too.
+            (
+                "a.rs:+3 see b.rs:12",
+                "a.rs",
+                LineRange::single(3),
+                Some("see b.rs:12"),
+            ),
+            (
+                "a.rs:\t3-5\t see b.rs:12",
+                "a.rs",
+                LineRange::new(3, 5),
+                Some("see b.rs:12"),
+            ),
+        ];
+        for (argument, file, range, note) in cases {
+            let got = named(argument);
+            assert_eq!(got.file, PathBuf::from(file), "{argument}");
+            assert_eq!(got.range, range, "{argument}");
+            assert_eq!(got.note.as_deref(), note, "{argument}");
+        }
     }
 
     #[test]
